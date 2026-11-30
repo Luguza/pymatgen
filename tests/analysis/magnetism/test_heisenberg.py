@@ -138,7 +138,7 @@ class TestHeisenbergMapperKnownHamiltonian:
         assert sorted(len(struct) for struct in hm.magnetic_structures) == [2, 2, 4, 8]
 
         aa, bb, ab = self._labels(hm)
-        ex_params, residual = hm.get_exchange()
+        ex_params, residual, _leave_one_out_error = hm.get_exchange()
 
         # One constant per sublattice pair, each recovered independently rather than
         # averaged together, and independent of the supercell each ordering lives in.
@@ -161,7 +161,7 @@ class TestHeisenbergMapperKnownHamiltonian:
         energies[0] += 0.05  # eV, on the 2-ion FM cell
         hm = HeisenbergMapper(structures, energies)
 
-        ex_params, residual = hm.get_exchange()
+        ex_params, residual, _leave_one_out_error = hm.get_exchange()
         assert residual > 0
 
         # The residual is a root mean square over the orderings, in meV per magnetic ion:
@@ -188,7 +188,7 @@ class TestHeisenbergMapperKnownHamiltonian:
         energies = [self._energy(*spins) for spins in orderings]
         energies[0] += 0.05  # eV of non-Heisenberg energy, on the 2-ion FM cell
         hm = HeisenbergMapper(structures, energies)
-        _ex_params, residual = hm.get_exchange()
+        _ex_params, residual, leave_one_out_error = hm.get_exchange()
 
         # Least squares has a closed form for this (the PRESS residual): P = H (H^T H)^-1 H^T maps
         # the energies onto the fitted ones, and leaving ordering i out divides its fit residual
@@ -197,20 +197,20 @@ class TestHeisenbergMapperKnownHamiltonian:
         E = hm.ex_mat["E"].to_numpy(dtype=float)
         P = H @ np.linalg.inv(H.T @ H) @ H.T
         leave_one_out_residuals = (P @ E - E) / (1 - np.diag(P))
-        assert hm.leave_one_out_error == approx(np.sqrt(np.mean(leave_one_out_residuals**2)) * 1000, rel=1e-9)
+        assert leave_one_out_error == approx(np.sqrt(np.mean(leave_one_out_residuals**2)) * 1000, rel=1e-9)
 
         # A left-out ordering is always predicted worse than the fit to all of them reproduces it.
-        assert hm.leave_one_out_error > residual
+        assert leave_one_out_error > residual
 
     def test_leave_one_out_error_is_infinite_when_an_ordering_alone_fixes_a_parameter(self):
         # Four orderings for four parameters: the fit reproduces any energies exactly, so the
         # residual is zero without telling anything. With one ordering left out, the other
         # three cannot fix all four parameters, so no left-out energy can be predicted.
         hm = self._mapper()
-        _ex_params, residual = hm.get_exchange()
+        _ex_params, residual, leave_one_out_error = hm.get_exchange()
 
         assert residual == approx(0, abs=1e-9)
-        assert hm.leave_one_out_error == np.inf
+        assert leave_one_out_error == np.inf
 
     def test_repeated_hamiltonian_rows_are_kept(self):
         # Reversing every moment leaves each product s_i.s_j untouched, so this ordering
@@ -359,7 +359,7 @@ class TestHeisenbergMapperKnownHamiltonian:
 
         aa, bb, ab = self._labels(hm)
         assert hm.dists[aa] == hm.dists[bb] == approx(self.D_AA, abs=1e-6)
-        ex_params, _residual = hm.get_exchange()
+        ex_params, _residual, _leave_one_out_error = hm.get_exchange()
         assert set(ex_params) == {"E0", aa, bb, ab}
         assert ex_params[ab] == approx(self.J_AB * 1000, abs=1e-6)
         assert ex_params[aa] == approx(self.J_AA * 1000, abs=1e-6)
@@ -406,7 +406,7 @@ class TestHeisenbergMapperKnownHamiltonian:
 
         aa, bb, ab = self._labels(hm)
         assert hm.dists[ab] == approx(self.D_AB, abs=1e-6)
-        ex_params, residual = hm.get_exchange()
+        ex_params, residual, _leave_one_out_error = hm.get_exchange()
         assert ex_params[ab] == approx(self.J_AB * 1000, abs=1e-6)
         assert ex_params[aa] == approx(self.J_AA * 1000, abs=1e-6)
         assert ex_params[bb] == approx(self.J_BB * 1000, abs=1e-6)
@@ -473,7 +473,7 @@ class TestHeisenbergMapperKnownHamiltonian:
         hm = HeisenbergMapper(structures, energies, parent=parent, matcher=loose_matcher)
 
         # Couplings are read off the parent geometry, so the shear does not change the fit.
-        ex_params, _residual = hm.get_exchange()
+        ex_params, _residual, _leave_one_out_error = hm.get_exchange()
         aa, bb, ab = self._labels(hm)
         assert ex_params[ab] == approx(self.J_AB * 1000, abs=1e-6)
         assert ex_params[aa] == approx(self.J_AA * 1000, abs=1e-6)
@@ -618,7 +618,7 @@ class TestHeisenbergMeanFieldTemperature:
         hm = self._mapper(j_nn)
         assert len(hm.interactions) == 1
 
-        ex_params, residual = hm.get_exchange()
+        ex_params, residual, _leave_one_out_error = hm.get_exchange()
         assert ex_params == approx({"E0": self.E0, "J1(Fe1-Fe1)": j_nn * 1000})
         assert residual == approx(0, abs=1e-9)
 
@@ -854,7 +854,7 @@ class TestHeisenbergMapperInequivalentBonds:
         energies = [self._energy(struct) for struct in structures]
 
         hm = HeisenbergMapper(structures, energies, parent=self._parent(), cutoff=self.CUTOFF)
-        ex_params, residual = hm.get_exchange()
+        ex_params, residual, _leave_one_out_error = hm.get_exchange()
 
         assert ex_params == approx(
             {

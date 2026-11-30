@@ -43,14 +43,16 @@ different supercells can be fitted together. This changed the public surface:
   per magnetic ion; those moved to ``mapper.energies_per_magnetic_ion``. The
   same split applies to :class:`HeisenbergModel`. The unmodified constructor
   inputs are still ``ordered_structures_``/``energies_``.
-* ``get_exchange`` now returns ``(ex_params, residual)`` rather than
-  ``ex_params`` alone. It is a least-squares fit over all orderings instead of
-  an exactly-determined solve. The ``{"<J>": ...}`` fallback for a single
-  interaction is gone: that J is now fitted together with E0. ``residual`` is
-  the RMS fit residual in meV per magnetic ion and is also stored on
-  ``mapper.residual`` and on :class:`HeisenbergModel`. It is only meaningful
-  with substantially more orderings than fitted parameters; otherwise the extra
+* ``get_exchange`` now returns ``(ex_params, residual, leave_one_out_error)``
+  rather than ``ex_params`` alone. It is a least-squares fit over all orderings
+  instead of an exactly-determined solve. The ``{"<J>": ...}`` fallback for a
+  single interaction is gone: that J is now fitted together with E0. ``residual``
+  is the RMS fit residual in meV per magnetic ion. It is only meaningful with
+  substantially more orderings than fitted parameters; otherwise the extra
   parameters overfit, lowering the residual without improving the fit.
+  ``leave_one_out_error`` does not drop this way: it is the RMS error in meV per
+  magnetic ion of predicting each ordering's energy from a fit to all the
+  others. Both are also stored on the mapper and on :class:`HeisenbergModel`.
   ``get_exchange`` reports an ill-conditioned fit with a ``UserWarning``
   instead of the module logger.
 * Interactions are no longer cut to n - 1 for n orderings, longest first.
@@ -807,14 +809,14 @@ class HeisenbergMapper:
 
         The residual is only meaningful with substantially more orderings than fitted
         parameters; otherwise the extra parameters overfit, lowering the residual without
-        improving the fit. The leave-one-out error, stored on ``self.leave_one_out_error``,
-        does not drop this way: it is the RMS error in meV per magnetic ion of predicting
-        each ordering's energy from a fit to all the others, and infinity if some ordering
-        alone fixes a parameter.
+        improving the fit. The leave-one-out error does not drop this way.
 
         Returns:
             ex_params (dict[str, float]): J_ij in meV/muB^2 and 'E0' in eV per magnetic ion.
             residual (float): RMS fit residual in meV per magnetic ion.
+            leave_one_out_error (float): RMS error in meV per magnetic ion of predicting each
+                ordering's energy from a fit to all the others; infinity if some ordering
+                alone fixes a parameter.
 
         Raises:
             ValueError: If no exchange interaction is left to fit.
@@ -845,7 +847,7 @@ class HeisenbergMapper:
 
         # Averaged over the orderings, not the degrees of freedom, so a square system works.
         residual = _MEV_PER_EV * float(np.sqrt(np.mean((design_matrix @ params - energies) ** 2)))  # meV per ion
-        self.leave_one_out_error = _MEV_PER_EV * _leave_one_out_rms_error(design_matrix, energies)
+        leave_one_out_error = _MEV_PER_EV * _leave_one_out_rms_error(design_matrix, energies)
         ex_params = {
             name: value if name == "E0" else _MEV_PER_EV * value  # J_ij in meV/muB^2, E0 in eV per ion
             for name, value in zip(col_names, params.tolist(), strict=True)
@@ -853,7 +855,8 @@ class HeisenbergMapper:
 
         self.ex_params = ex_params
         self.residual = residual
-        return self.ex_params, self.residual
+        self.leave_one_out_error = leave_one_out_error
+        return self.ex_params, self.residual, self.leave_one_out_error
 
     def get_interaction_graph(self, filename=None, ordering_index=0):
         """Get a StructureGraph with edges and weights that correspond to exchange
@@ -903,7 +906,7 @@ class HeisenbergMapper:
         Returns:
             HeisenbergModel: MSONable object.
         """
-        ex_params, residual = self.get_exchange()
+        ex_params, residual, leave_one_out_error = self.get_exchange()
         return HeisenbergModel(
             formula=str(self.ordered_structures_[0].reduced_formula),
             structures=self.structures,
@@ -921,7 +924,7 @@ class HeisenbergMapper:
             ex_mat=self.ex_mat,
             ex_params=ex_params,
             residual=residual,
-            leave_one_out_error=self.leave_one_out_error,
+            leave_one_out_error=leave_one_out_error,
             igraph=self.get_interaction_graph(),
         )
 
@@ -1223,7 +1226,10 @@ class HeisenbergModel(MSONable):
             residual (float): RMS residual of the fit that produced ex_params, in meV per
                 magnetic ion.
             leave_one_out_error (float): RMS error of predicting each ordering's energy from a
-                fit to all the others, in meV per magnetic ion.
+                fit to all the others, in meV per magnetic ion; infinity if some ordering alone
+                fixes a parameter. as_dict keeps the infinity, which json and monty write as
+                the non-standard token Infinity and read back; strict JSON parsers reject it
+                and orjson writes null.
             igraph (StructureGraph): Exchange interaction graph, edge weights in meV.
         """
         self.formula = formula
