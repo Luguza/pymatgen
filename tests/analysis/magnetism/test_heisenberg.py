@@ -13,6 +13,7 @@ from pymatgen.analysis.magnetism.heisenberg import Bond, HeisenbergMapper, Heise
 from pymatgen.analysis.structure_matcher import StructureMatcher
 from pymatgen.core import Lattice, Species
 from pymatgen.core.structure import Structure
+from pymatgen.io.vampire import JOULE_PER_MEV, UNIT_CELL_FILE, VampireInput
 
 # Taken from scipy rather than copied out of HeisenbergMapper.get_mft_temperature, so a
 # wrong constant in the implementation shows up here instead of cancelling out.
@@ -871,3 +872,72 @@ class TestHeisenbergMapperInequivalentBonds:
             abs=1e-6,
         )
         assert residual_standard_error == approx(0, abs=1e-9)
+
+
+class TestHeisenbergModelToVampire:
+    """Square lattice of Fe with one antiferromagnetic nearest-neighbor exchange.
+
+    The VAMPIRE unit-cell file is written from the mapper's own interaction graph, so it
+    is checked against the mapper's exchange convention. The moments are not 1 muB, so
+    the file also shows whether the J per muB^2 became a J per unit spin.
+    """
+
+    MOMENT = 3.0  # muB
+    EXCHANGE = -1.0  # meV/muB^2 per bond, E = -sum_<ij> J m_i m_j, as the mapper fits it
+    UNIT_SPIN_EXCHANGE = EXCHANGE * MOMENT**2  # meV per bond for unit spins, as VAMPIRE reads it
+    COORDINATION = 4
+
+    @classmethod
+    def _ordering(cls, spins: list[list[int]]) -> Structure:
+        num_rows, num_columns = len(spins), len(spins[0])
+        lattice = Lattice.from_parameters(num_columns, num_rows, 10, 90, 90, 90)
+        coords = [
+            [column / num_columns, row / num_rows, 0.5] for row in range(num_rows) for column in range(num_columns)
+        ]
+        magmoms = [cls.MOMENT * spin for spin_row in spins for spin in spin_row]
+        return Structure(lattice, ["Fe"] * len(coords), coords, site_properties={"magmom": magmoms})
+
+    def _energy(self, spins: list[list[int]]) -> float:
+        num_rows, num_columns = len(spins), len(spins[0])
+        bond_spin_products = sum(
+            spins[row][column] * (spins[row][(column + 1) % num_columns] + spins[(row + 1) % num_rows][column])
+            for row in range(num_rows)
+            for column in range(num_columns)
+        )
+        return -self.EXCHANGE * self.MOMENT**2 / 1000 * bond_spin_products  # eV
+
+    @pytest.fixture
+    def unit_cell_blocks(self) -> tuple[list[str], int, list[str]]:
+        """Atom lines, declared material count and interaction lines of the unit-cell file."""
+        orderings = [[[1, 1], [1, 1]], [[1, -1], [-1, 1]]]  # ferromagnet, checkerboard
+        mapper = HeisenbergMapper(
+            [self._ordering(spins) for spins in orderings], [self._energy(spins) for spins in orderings]
+        )
+        model = mapper.get_heisenberg_model()
+        vampire_input = VampireInput.from_exchange_graph(
+            model.magnetic_structures[0], model.sublattice_ids[0], model.igraph
+        )
+        lines = str(vampire_input[UNIT_CELL_FILE]).splitlines()
+        atoms_at = lines.index("# Atoms num_materials; id cx cy cz mat cat hcat")
+        num_atoms, num_materials = (int(value) for value in lines[atoms_at + 1].split())
+        interactions_at = lines.index("# Interactions")
+        return lines[atoms_at + 2 : atoms_at + 2 + num_atoms], num_materials, lines[interactions_at + 2 :]
+
+    def test_every_bond_carries_the_fitted_exchange_in_joule(self, unit_cell_blocks: tuple[list[str], int, list[str]]):
+        atom_lines, _, interaction_lines = unit_cell_blocks
+
+        # Each bond is listed once from each of its two sites.
+        assert len(interaction_lines) == self.COORDINATION * len(atom_lines)
+        for line in interaction_lines:
+            assert float(line.split()[-1]) == approx(self.UNIT_SPIN_EXCHANGE * JOULE_PER_MEV)
+
+    def test_every_bond_joins_the_two_spin_directions(self, unit_cell_blocks: tuple[list[str], int, list[str]]):
+        # In the checkerboard ground state every nearest neighbor is antiparallel, so each
+        # interaction must join sites of different materials if its indices match the atoms.
+        atom_lines, num_materials, interaction_lines = unit_cell_blocks
+        material_of_site = [int(line.split()[4]) for line in atom_lines]
+
+        assert num_materials == 2
+        for line in interaction_lines:
+            _, site_i, site_j = (int(value) for value in line.split()[:3])
+            assert material_of_site[site_i] != material_of_site[site_j]
