@@ -161,6 +161,11 @@ def _analyzer(structure: Structure, **kwargs) -> CollinearMagneticStructureAnaly
     )
 
 
+def _default_matcher() -> StructureMatcher:
+    """StructureMatcher that matches each ordering as a supercell of the parent cell."""
+    return StructureMatcher(primitive_cell=False, attempt_supercell=True)
+
+
 def _nonmagnetic(structure: Structure) -> Structure:
     """Nonmagnetic copy of a structure (moments zeroed, all ions kept)."""
     nonmagnetic = _analyzer(structure).get_nonmagnetic_structure(make_primitive=False)
@@ -425,7 +430,7 @@ class ComputedOrdering:
         structure: Structure,
         energy: float,
         parent: ParentCell,
-        matcher: StructureMatcher,
+        matcher: StructureMatcher | None = None,
         default_magmoms: dict | None = None,
     ):
         """
@@ -434,11 +439,14 @@ class ComputedOrdering:
             energy (float): Its total energy (eV).
             parent (ParentCell): The parent cell it is mapped onto.
             matcher (StructureMatcher): Maps the parent onto the ordering. It must have
-                primitive_cell=False and attempt_supercell=True.
+                primitive_cell=False and attempt_supercell=True. Defaults to None, which uses
+                the same matcher as HeisenbergMapper.
             default_magmoms (dict): Elements that can carry a moment, as in
                 CollinearMagneticStructureAnalyzer. Defaults to None, which uses
                 default_magmoms.yaml.
         """
+        if matcher is None:
+            matcher = _default_matcher()
         settings = matcher.as_dict()
         if settings["primitive_cell"] or not settings["attempt_supercell"]:
             raise ValueError(
@@ -558,15 +566,15 @@ class HeisenbergMapper:
 
     def __init__(
         self,
-        ordered_structures,
-        energies,
-        parent=None,
-        cutoff=0,
+        ordered_structures: list[Structure],
+        energies: list[float],
+        parent: Structure | None = None,
+        cutoff: float = 0,
         tol: float | None = None,
         symprec: float = DEFAULT_SYMPREC,
         matcher: StructureMatcher | None = None,
-        default_magmoms: dict | None = None,
-    ):
+        default_magmoms: dict[str, float] | None = None,
+    ) -> None:
         """Map collinear orderings, possibly in different supercells of a common parent
         cell, onto a classical Heisenberg model.
 
@@ -613,7 +621,7 @@ class HeisenbergMapper:
             )
 
         if matcher is None:
-            matcher = StructureMatcher(primitive_cell=False, attempt_supercell=True)
+            matcher = _default_matcher()
 
         # Save original copies of inputs
         self.ordered_structures_ = ordered_structures
@@ -625,9 +633,9 @@ class HeisenbergMapper:
         self.matcher = matcher
         self.default_magmoms = default_magmoms
         # Set by get_exchange.
-        self.ex_params = None
-        self.residual = None
-        self.leave_one_out_error = None
+        self.ex_params: dict[str, float] | None = None
+        self.residual: float | None = None
+        self.leave_one_out_error: float | None = None
 
         # The magnetic species: the elements that carry a moment in any ordering.
         magnetic_species = self._magnetic_species(ordered_structures, default_magmoms)
@@ -650,71 +658,71 @@ class HeisenbergMapper:
         self.ex_mat = self._exchange_matrix()
 
     @property
-    def structures(self):
-        """list[Structure]: Each ordering with all ions retained."""
+    def structures(self) -> list[Structure]:
+        """Each ordering with all ions retained."""
         return [ordering.structure for ordering in self.orderings]
 
     @property
-    def magnetic_structures(self):
-        """list[Structure]: Magnetic-only structure of each ordering."""
+    def magnetic_structures(self) -> list[Structure]:
+        """Magnetic-only structure of each ordering."""
         return [ordering.magnetic_structure for ordering in self.orderings]
 
     @property
-    def energies(self):
-        """list[float]: Total energy (eV) of each ordering, as supplied to the constructor."""
+    def energies(self) -> list[float]:
+        """Total energy (eV) of each ordering, as supplied to the constructor."""
         return [ordering.energy for ordering in self.orderings]
 
     @property
-    def energies_per_magnetic_ion(self):
-        """list[float]: Energy per magnetic ion (eV) of each ordering - the energies the fit uses."""
+    def energies_per_magnetic_ion(self) -> list[float]:
+        """Energy per magnetic ion (eV) of each ordering - the energies the fit uses."""
         return [ordering.energy_per_magnetic_ion for ordering in self.orderings]
 
     @property
-    def coupling_graphs(self):
-        """list[StructureGraph]: Coupling graph of each ordering, on its ideal magnetic-only cell."""
+    def coupling_graphs(self) -> list[StructureGraph]:
+        """Coupling graph of each ordering, on its ideal magnetic-only cell."""
         return [ordering.coupling_graph for ordering in self.orderings]
 
     @property
-    def sublattice_ids(self):
-        """list[list[int]]: sublattice_ids[k][i] is the sublattice id of magnetic site i
-        in ordering k, aligned with that ordering's graph.
+    def sublattice_ids(self) -> list[list[int]]:
+        """sublattice_ids[k][i] is the sublattice id of magnetic site i in ordering k,
+        aligned with that ordering's graph.
         """
         return [ordering.sublattice_ids for ordering in self.orderings]
 
     @property
-    def sublattice_wyckoff_symbols(self):
-        """dict[int, str]: Maps each sublattice id to its wyckoff symbol."""
+    def sublattice_wyckoff_symbols(self) -> dict[int, str]:
+        """Maps each sublattice id to its wyckoff symbol."""
         return self.parent.sublattice_wyckoff_symbols
 
     @property
-    def sublattice_names(self):
-        """dict[int, str]: Maps each sublattice id to its name, e.g. 'Fe1'."""
+    def sublattice_names(self) -> dict[int, str]:
+        """Maps each sublattice id to its name, e.g. 'Fe1'."""
         return self.parent.sublattice_names
 
     @property
-    def interactions(self):
-        """dict[tuple[int, int], list[str]]: J labels of each sublattice pair (i, j), i <= j,
-        nearest first. E.g. {(0, 1): ['J1(Fe1-Mn1)', 'J4(Fe1-Mn1)']}.
+    def interactions(self) -> dict[tuple[int, int], list[str]]:
+        """J labels of each sublattice pair (i, j), i <= j, nearest first.
+        E.g. {(0, 1): ['J1(Fe1-Mn1)', 'J4(Fe1-Mn1)']}.
         """
-        labels = defaultdict(list)
+        labels: defaultdict[tuple[int, int], list[str]] = defaultdict(list)
         for interaction in self.parent.interactions:
             labels[interaction.sublattices].append(interaction.label)
         return dict(labels)
 
     @property
-    def dists(self):
-        """dict[str, float]: Bond length (Angstrom) of each J label."""
+    def dists(self) -> dict[str, float]:
+        """Bond length (Angstrom) of each J label."""
         return {interaction.label: interaction.length for interaction in self.parent.interactions}
 
     @staticmethod
-    def _magnetic_species(ordered_structures, default_magmoms):
+    def _magnetic_species(ordered_structures: list[Structure], default_magmoms: dict[str, float] | None) -> set[str]:
         """Elements of default_magmoms with a moment in any ordering. Pooled over all orderings,
         so an ion whose moment relaxed to zero in one ordering stays on its sublattice there.
 
         Warns about moments above _ZEROED_MOMENT_WARNING_THRESHOLD on any other species, since
         the fit zeroes them.
         """
-        magnetic_species = set()
+        magnetic_species: set[str] = set()
         largest_zeroed_moment: dict[str, float] = {}
         for struct in ordered_structures:
             # threshold_nonmag=0.0 keeps the moments on other species, so they can be reported.
@@ -743,7 +751,9 @@ class HeisenbergMapper:
         return magnetic_species
 
     @staticmethod
-    def _inferred_parent(ordered_structures, energies, magnetic_species):
+    def _inferred_parent(
+        ordered_structures: list[Structure], energies: list[float], magnetic_species: set[str]
+    ) -> Structure:
         """The ordering with the lowest energy per magnetic ion, as a stand-in parent, with a UserWarning."""
         warnings.warn(
             "No `parent` cell supplied; the magnetic sublattices are inferred from the "
@@ -762,7 +772,7 @@ class HeisenbergMapper:
         ]
         return ordered_structures[int(np.argmin(energies_per_magnetic_ion))]
 
-    def _exchange_matrix(self):
+    def _exchange_matrix(self) -> pd.DataFrame:
         """One row per ordering: its energy per magnetic ion 'E', 'E0' = 1 and its spin products.
 
         Drops each J whose column depends linearly on E0 and the shorter J's, with a UserWarning.
@@ -778,8 +788,9 @@ class HeisenbergMapper:
         # Signs, not moments: small moment differences between orderings would hide a dependence.
         sign_mat = pd.DataFrame([{"E0": 1.0, **ordering.spin_products(signs_only=True)} for ordering in self.orderings])
         kept = ["E0"]
-        dropped = []
-        for label in sorted(self.dists, key=self.dists.get):
+        dropped: list[str] = []
+        dists = self.dists
+        for label in sorted(dists, key=dists.__getitem__):
             if np.linalg.matrix_rank(sign_mat[[*kept, label]]) > len(kept):
                 kept.append(label)
             else:
@@ -798,7 +809,7 @@ class HeisenbergMapper:
 
         return ex_mat[["E", *kept]]
 
-    def get_exchange(self):
+    def get_exchange(self) -> tuple[dict[str, float], float]:
         """Fit E0 and the J_ij to the energies of all orderings by least squares.
 
         The J_ij multiply the raw moments, so they are in meV/muB^2 (bond energy
@@ -853,9 +864,9 @@ class HeisenbergMapper:
 
         self.ex_params = ex_params
         self.residual = residual
-        return self.ex_params, self.residual
+        return ex_params, residual
 
-    def get_interaction_graph(self, filename=None, ordering_index=0):
+    def get_interaction_graph(self, filename: str | None = None, ordering_index: int = 0) -> StructureGraph:
         """Get a StructureGraph with edges and weights that correspond to exchange
         interactions and J_ij values, respectively.
 
@@ -870,8 +881,7 @@ class HeisenbergMapper:
         Returns:
             StructureGraph: Exchange interaction graph.
         """
-        if self.ex_params is None:
-            self.get_exchange()
+        ex_params = self.ex_params if self.ex_params is not None else self.get_exchange()[0]
 
         ordering = self.orderings[ordering_index]
         structure = ordering.ideal_magnetic_structure.copy()  # the returned graph must not share it
@@ -881,10 +891,10 @@ class HeisenbergMapper:
         )
 
         for i, j, image, interaction in ordering.coupled_bonds():
-            left_out_of_fit = interaction.label not in self.ex_params
+            left_out_of_fit = interaction.label not in ex_params
             if left_out_of_fit:
                 continue
-            exchange_constant = self.ex_params[interaction.label] * abs(magmoms[i] * magmoms[j])  # meV
+            exchange_constant = ex_params[interaction.label] * abs(magmoms[i] * magmoms[j])  # meV
             # add_edge stores a zero weight as no weight at all.
             if exchange_constant == 0:
                 continue
@@ -897,7 +907,7 @@ class HeisenbergMapper:
 
         return igraph
 
-    def get_heisenberg_model(self):
+    def get_heisenberg_model(self) -> HeisenbergModel:
         """Save results of mapping to a HeisenbergModel object.
 
         Returns:
@@ -1175,51 +1185,54 @@ class HeisenbergModel(MSONable):
 
     def __init__(
         self,
-        formula=None,
-        structures=None,
-        magnetic_structures=None,
-        energies=None,
-        energies_per_magnetic_ion=None,
-        cutoff=None,
-        symprec=None,
-        coupling_graphs=None,
-        sublattice_ids=None,
-        sublattice_names=None,
-        sublattice_wyckoff_symbols=None,
-        interactions=None,
-        dists=None,
-        ex_mat=None,
-        ex_params=None,
-        residual=None,
-        leave_one_out_error=None,
-        igraph=None,
-    ):
+        formula: str,
+        structures: list[Structure],
+        magnetic_structures: list[Structure],
+        energies: list[float],
+        energies_per_magnetic_ion: list[float],
+        cutoff: float,
+        symprec: float,
+        coupling_graphs: list[StructureGraph],
+        sublattice_ids: list[list[int]],
+        sublattice_names: dict[int, str],
+        sublattice_wyckoff_symbols: dict[int, str],
+        interactions: dict[tuple[int, int], list[str]],
+        dists: dict[str, float],
+        ex_mat: pd.DataFrame,
+        ex_params: dict[str, float],
+        residual: float,
+        leave_one_out_error: float,
+        igraph: StructureGraph,
+    ) -> None:
         """
         Args:
             formula (str): Reduced formula of compound.
-            structures (list): Each ordering with all ions retained, with magmoms.
-            magnetic_structures (list): Magnetic-only cell of each ordering. coupling_graphs and
-                sublattice_ids are indexed against these, not against structures. The
-                coupling graphs hold the same sites at the parent's positions.
-            energies (list): Total energy (eV) of each ordering.
-            energies_per_magnetic_ion (list): Energy per magnetic ion (eV) of each ordering,
-                the energies the exchange parameters were fitted to.
-            cutoff (float): Every bond within this distance (Angstrom) couples.
+            structures (list[Structure]): Each ordering with all ions retained, with magmoms.
+            magnetic_structures (list[Structure]): Magnetic-only cell of each ordering.
+                coupling_graphs and sublattice_ids are indexed against these, not against
+                structures. The coupling graphs hold the same sites at the parent's positions.
+            energies (list[float]): Total energy (eV) of each ordering.
+            energies_per_magnetic_ion (list[float]): Energy per magnetic ion (eV) of each
+                ordering, the energies the exchange parameters were fitted to.
+            cutoff (float): Every bond within this distance (Angstrom) couples. A sublattice
+                pair without such a bond couples through its shortest bonds, so 0 keeps only
+                the shortest bonds of each pair.
             symprec (float): Symmetry tolerance (Angstrom) the parent's sublattices and
                 interactions were found with.
-            coupling_graphs (list): Coupling graph of each ordering, built on its magnetic
-                sites at the parent's positions.
+            coupling_graphs (list[StructureGraph]): Coupling graph of each ordering, built on
+                its magnetic sites at the parent's positions.
             sublattice_ids (list[list[int]]): sublattice_ids[k][i] is the sublattice id of
                 site i in ordering k.
-            sublattice_names (dict): Maps each sublattice id to its name, e.g. 'Fe1'.
-            sublattice_wyckoff_symbols (dict): Maps each sublattice id to its wyckoff symbol.
-            interactions (dict): {(i, j): [J label, ...]} - the interactions of each
-                sublattice pair, nearest first.
-            dists (dict): {J label: bond length in Angstrom}.
+            sublattice_names (dict[int, str]): Maps each sublattice id to its name, e.g. 'Fe1'.
+            sublattice_wyckoff_symbols (dict[int, str]): Maps each sublattice id to its
+                wyckoff symbol.
+            interactions (dict[tuple[int, int], list[str]]): {(i, j): [J label, ...]} - the
+                interactions of each sublattice pair, nearest first.
+            dists (dict[str, float]): {J label: bond length in Angstrom}.
             ex_mat (DataFrame): Heisenberg Hamiltonian (per magnetic ion) for each ordering.
-            ex_params (dict): Exchange parameter values. The J_ij are in meV/muB^2 (they
-                multiply the raw moments, see HeisenbergMapper.get_exchange); the included
-                'E0' offset is in eV per magnetic ion.
+            ex_params (dict[str, float]): Exchange parameter values. The J_ij are in meV/muB^2
+                (they multiply the raw moments, see HeisenbergMapper.get_exchange); the
+                included 'E0' offset is in eV per magnetic ion.
             residual (float): RMS residual of the fit that produced ex_params, in meV per
                 magnetic ion.
             leave_one_out_error (float): RMS error of predicting each ordering's energy from a
