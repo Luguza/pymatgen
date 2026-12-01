@@ -43,14 +43,14 @@ different supercells can be fitted together. This changed the public surface:
   per magnetic ion; those moved to ``mapper.energies_per_magnetic_ion``. The
   same split applies to :class:`HeisenbergModel`. The unmodified constructor
   inputs are still ``ordered_structures_``/``energies_``.
-* ``get_exchange`` now returns ``(ex_params, residual)`` rather than
-  ``ex_params`` alone. It is a least-squares fit over all orderings instead of
-  an exactly-determined solve. The ``{"<J>": ...}`` fallback for a single
-  interaction is gone: that J is now fitted together with E0. ``residual`` is
-  the RMS fit residual in meV per magnetic ion and is also stored on
-  ``mapper.residual`` and on :class:`HeisenbergModel`. It is only meaningful
-  with substantially more orderings than fitted parameters; otherwise the extra
-  parameters overfit, lowering the residual without improving the fit.
+* ``get_exchange`` now returns ``(ex_params, residual_standard_error,
+  leave_one_out_error)`` rather than ``ex_params`` alone. It is a least-squares fit
+  over all orderings instead of an exactly-determined solve. The ``{"<J>": ...}``
+  fallback for a single interaction is gone: that J is now fitted together with E0.
+  ``residual_standard_error`` estimates the size of the fit error, DFT noise plus
+  exchange beyond the cutoff, in meV per magnetic ion; ``leave_one_out_error`` is the
+  RMS error of predicting each ordering from a fit to all the others. Both are also
+  stored on the mapper and on :class:`HeisenbergModel`; see ``get_exchange``.
   ``get_exchange`` reports an ill-conditioned fit with a ``UserWarning``
   instead of the module logger.
 * Interactions are no longer cut to n - 1 for n orderings, longest first.
@@ -182,6 +182,22 @@ def _magnetic_sites(sites, magnetic_species: set[str]) -> list:
 def _as_image(cells) -> tuple[int, int, int]:
     """A whole-cell lattice translation as a tuple of ints."""
     return tuple(int(cell) for cell in cells)
+
+
+def _residual_standard_error(design_matrix: np.ndarray, energies: np.ndarray, params: np.ndarray) -> float:
+    """Residual standard error sqrt(RSS / (n - p)) of the least-squares fit params, with RSS
+    the sum of squared fit errors, n the rows and p the parameters.
+
+    Each fitted parameter removes one dimension of the noise from the fit errors, so
+    RSS / n would underestimate it. Infinity for n = p: the fit is then exact and leaves
+    no estimate.
+    """
+    n_rows, n_params = design_matrix.shape
+    degrees_of_freedom = n_rows - n_params
+    if degrees_of_freedom == 0:
+        return float("inf")
+    squared_errors = (design_matrix @ params - energies) ** 2
+    return float(np.sqrt(np.sum(squared_errors) / degrees_of_freedom))
 
 
 def _leave_one_out_rms_error(design_matrix: np.ndarray, energies: np.ndarray) -> float:
@@ -634,7 +650,7 @@ class HeisenbergMapper:
         self.default_magmoms = default_magmoms
         # Set by get_exchange.
         self.ex_params: dict[str, float] | None = None
-        self.residual: float | None = None
+        self.residual_standard_error: float | None = None
         self.leave_one_out_error: float | None = None
 
         # The magnetic species: the elements that carry a moment in any ordering.
@@ -809,23 +825,32 @@ class HeisenbergMapper:
 
         return ex_mat[["E", *kept]]
 
-    def get_exchange(self) -> tuple[dict[str, float], float]:
+    def get_exchange(self) -> tuple[dict[str, float], float, float]:
         """Fit E0 and the J_ij to the energies of all orderings by least squares.
 
         The J_ij multiply the raw moments, so they are in meV/muB^2 (bond energy
         J_ij * m_i * m_j); this keeps moment magnitudes that differ between orderings out
         of the fitted J_ij.
 
-        The residual is only meaningful with substantially more orderings than fitted
-        parameters; otherwise the extra parameters overfit, lowering the residual without
-        improving the fit. The leave-one-out error, stored on ``self.leave_one_out_error``,
-        does not drop this way: it is the RMS error in meV per magnetic ion of predicting
-        each ordering's energy from a fit to all the others, and infinity if some ordering
-        alone fixes a parameter.
+        The fit models the energies per magnetic ion as E = X beta + epsilon, with X the
+        exchange matrix ex_mat without its 'E' column and beta the parameters E0 and J_ij.
+        The error epsilon holds both the DFT noise and the exchange beyond the cutoff that
+        the model leaves out. The residual standard error estimates the size of epsilon, so
+        it cannot tell the two apart: if it drops when the fit is rerun with a larger
+        cutoff, the missing exchange dominated. Like the energies it fits, it is per
+        magnetic ion; to compare it with a DFT error per atom, multiply it by the magnetic
+        ions per atom.
+
+        All three return values are also stored on the mapper.
 
         Returns:
             ex_params (dict[str, float]): J_ij in meV/muB^2 and 'E0' in eV per magnetic ion.
-            residual (float): RMS fit residual in meV per magnetic ion.
+            residual_standard_error (float): Size of epsilon in meV per magnetic ion,
+                sqrt(RSS / (n - p)) with RSS the sum of squared fit errors, n the orderings
+                and p the fitted parameters, E0 included. Infinity for n = p, where the fit is exact.
+            leave_one_out_error (float): RMS error of predicting each ordering's energy from a
+                fit to all the others, in meV per magnetic ion; infinity if some ordering
+                alone fixes a parameter.
 
         Raises:
             ValueError: If no exchange interaction is left to fit.
@@ -853,18 +878,18 @@ class HeisenbergMapper:
             )
 
         params = np.linalg.lstsq(design_matrix, energies, rcond=None)[0]
-
-        # Averaged over the orderings, not the degrees of freedom, so a square system works.
-        residual = _MEV_PER_EV * float(np.sqrt(np.mean((design_matrix @ params - energies) ** 2)))  # meV per ion
-        self.leave_one_out_error = _MEV_PER_EV * _leave_one_out_rms_error(design_matrix, energies)
         ex_params = {
             name: value if name == "E0" else _MEV_PER_EV * value  # J_ij in meV/muB^2, E0 in eV per ion
             for name, value in zip(col_names, params.tolist(), strict=True)
         }
 
+        residual_standard_error = _MEV_PER_EV * _residual_standard_error(design_matrix, energies, params)
+        leave_one_out_error = _MEV_PER_EV * _leave_one_out_rms_error(design_matrix, energies)
+
         self.ex_params = ex_params
-        self.residual = residual
-        return ex_params, residual
+        self.residual_standard_error = residual_standard_error
+        self.leave_one_out_error = leave_one_out_error
+        return ex_params, residual_standard_error, leave_one_out_error
 
     def get_interaction_graph(self, filename: str | None = None, ordering_index: int = 0) -> StructureGraph:
         """Get a StructureGraph with edges and weights that correspond to exchange
@@ -913,7 +938,7 @@ class HeisenbergMapper:
         Returns:
             HeisenbergModel: MSONable object.
         """
-        ex_params, residual = self.get_exchange()
+        ex_params, residual_standard_error, leave_one_out_error = self.get_exchange()
         return HeisenbergModel(
             formula=str(self.ordered_structures_[0].reduced_formula),
             structures=self.structures,
@@ -930,8 +955,8 @@ class HeisenbergMapper:
             dists=self.dists,
             ex_mat=self.ex_mat,
             ex_params=ex_params,
-            residual=residual,
-            leave_one_out_error=self.leave_one_out_error,
+            residual_standard_error=residual_standard_error,
+            leave_one_out_error=leave_one_out_error,
             igraph=self.get_interaction_graph(),
         )
 
@@ -1200,7 +1225,7 @@ class HeisenbergModel(MSONable):
         dists: dict[str, float],
         ex_mat: pd.DataFrame,
         ex_params: dict[str, float],
-        residual: float,
+        residual_standard_error: float,
         leave_one_out_error: float,
         igraph: StructureGraph,
     ) -> None:
@@ -1233,8 +1258,11 @@ class HeisenbergModel(MSONable):
             ex_params (dict[str, float]): Exchange parameter values. The J_ij are in meV/muB^2
                 (they multiply the raw moments, see HeisenbergMapper.get_exchange); the
                 included 'E0' offset is in eV per magnetic ion.
-            residual (float): RMS residual of the fit that produced ex_params, in meV per
-                magnetic ion.
+            residual_standard_error (float): Size of the error of the fit that produced
+                ex_params, DFT noise plus exchange beyond the cutoff, in meV per magnetic ion
+                (see HeisenbergMapper.get_exchange): sqrt(RSS / (n - p)) with RSS the sum of
+                squared fit errors, n the orderings and p the fitted parameters, E0
+                included. Infinity for n = p.
             leave_one_out_error (float): RMS error of predicting each ordering's energy from a
                 fit to all the others, in meV per magnetic ion.
             igraph (StructureGraph): Exchange interaction graph, edge weights in meV.
@@ -1254,7 +1282,7 @@ class HeisenbergModel(MSONable):
         self.dists = dists
         self.ex_mat = ex_mat
         self.ex_params = ex_params
-        self.residual = residual
+        self.residual_standard_error = residual_standard_error
         self.leave_one_out_error = leave_one_out_error
         self.igraph = igraph
 
@@ -1275,7 +1303,7 @@ class HeisenbergModel(MSONable):
             "sublattice_ids": self.sublattice_ids,
             "dists": self.dists,
             "ex_params": self.ex_params,
-            "residual": self.residual,
+            "residual_standard_error": self.residual_standard_error,
             "leave_one_out_error": self.leave_one_out_error,
             "igraph": self.igraph.as_dict(),
             # Sanitize int keys / DataFrame
@@ -1333,7 +1361,7 @@ class HeisenbergModel(MSONable):
             dists=dct["dists"],
             ex_mat=ex_mat,
             ex_params=dct["ex_params"],
-            residual=dct["residual"],
+            residual_standard_error=dct["residual_standard_error"],
             leave_one_out_error=dct["leave_one_out_error"],
             igraph=igraph,
         )
