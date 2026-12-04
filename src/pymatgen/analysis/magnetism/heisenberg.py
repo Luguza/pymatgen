@@ -246,23 +246,38 @@ class ParentCell:
         structure: Structure,
         magnetic_species: set[str],
         cutoff: float = 0,
+        shells: int = 0,
         symprec: float = DEFAULT_SYMPREC,
     ):
-        """
+        """Find the sublattices and the coupled bonds of a parent cell.
+
+        With cutoff (and shells) 0, every sublattice pair, a sublattice with itself
+        included, couples through its nearest bonds only.
+
         Args:
             structure (Structure): Parent cell. Moments are dropped and it is reduced to its
                 primitive cell.
             magnetic_species (set[str]): Elements whose sites form the magnetic sublattices.
-            cutoff (float): Every bond within this distance (Angstrom) couples. A sublattice pair
-                without such a bond couples through its shortest bonds. Defaults to 0, which
-                keeps only the shortest bonds of each pair.
+            cutoff (float): Additionally, all other bonds between magnetic sites within this
+                radius (Angstrom) couple. Each symmetry orbit of bonds is one J, so a longer
+                cutoff adds J's, which need more orderings to fit. Defaults to 0.
+            shells (int): Sets the cutoff halfway between the shells-th and the next distinct
+                bond length between magnetic sites; lengths within symprec count as one. Being
+                relative, one value suits any cell, as in high-throughput use. If both are
+                given, the longer cutoff wins. Defaults to 0.
             symprec (float): Symmetry tolerance (Angstrom) for the sublattices and interactions.
                 Defaults to 0.01.
+
+        Raises:
+            ValueError: If shells is negative, or if fewer than shells + 1 distinct bond
+                lengths lie within MAX_SEARCH_DIST.
         """
         self.structure = _nonmagnetic(structure).get_primitive_structure()
         self.magnetic_species = magnetic_species
-        self.cutoff = cutoff
         self.symprec = symprec
+        self.shells = shells
+        # The longest coupled bond beyond the nearest ones, in Angstrom.
+        self.cutoff = max(cutoff, self._cutoff_of_shells(shells))
 
         analyzer = SpacegroupAnalyzer(self.structure, symprec=symprec)
         self._symmetry_ops = analyzer.get_symmetry_operations()
@@ -287,7 +302,7 @@ class ParentCell:
         if uncoupled_pairs:
             warnings.warn(
                 f"The sublattice pairs {uncoupled_pairs} have no neighbor within "
-                f"{max(cutoff, MAX_SEARCH_DIST)} Angstrom, so the model has no exchange "
+                f"{max(self.cutoff, MAX_SEARCH_DIST)} Angstrom, so the model has no exchange "
                 "constant between them.",
                 UserWarning,
                 # ParentCell.__init__ <- HeisenbergMapper.__init__ <- caller
@@ -323,6 +338,32 @@ class ParentCell:
             interaction = self._interaction_of.get(Bond(start, end, _as_image(np.round(cells))))
             if interaction is not None:
                 yield int(i), int(j), _as_image(image), interaction
+
+    def _cutoff_of_shells(self, shells: int) -> float:
+        """Cutoff (Angstrom) halfway between the shells-th and the next distinct bond length
+        between magnetic sites, lengths within symprec counting as one; 0 for no shells.
+        """
+        if shells < 0:
+            raise ValueError(f"shells must not be negative, got {shells}.")
+        if shells == 0:
+            return 0.0
+        is_magnetic = [site.specie.symbol in self.magnetic_species for site in self.structure]
+        starts, ends, _images, lengths = self.structure.get_neighbor_list(MAX_SEARCH_DIST)
+        magnetic_lengths = sorted(
+            float(length)
+            for start, end, length in zip(starts, ends, lengths, strict=True)
+            if is_magnetic[start] and is_magnetic[end]
+        )
+        distinct_lengths: list[float] = []
+        for length in magnetic_lengths:
+            if not distinct_lengths or length - distinct_lengths[-1] > self.symprec:
+                distinct_lengths.append(length)
+        if len(distinct_lengths) <= shells:
+            raise ValueError(
+                f"shells={shells} needs {shells + 1} distinct bond lengths between magnetic sites, "
+                f"but only {len(distinct_lengths)} lie within {MAX_SEARCH_DIST} Angstrom."
+            )
+        return (distinct_lengths[shells - 1] + distinct_lengths[shells]) / 2
 
     def _sublattices(self, symmetrized) -> tuple[list[int], dict[int, str], dict[int, str]]:
         """The sublattices: the symmetry orbits of the magnetic sites of symmetrized.
@@ -586,6 +627,7 @@ class HeisenbergMapper:
         energies: list[float],
         parent: Structure | None = None,
         cutoff: float = 0,
+        shells: int = 0,
         tol: float | None = None,
         symprec: float = DEFAULT_SYMPREC,
         matcher: StructureMatcher | None = None,
@@ -601,9 +643,15 @@ class HeisenbergMapper:
                 magnetic sublattices and the interactions; it is reduced to its primitive
                 cell. If None, the lowest-energy ordering is used, which is only correct if
                 that ordering kept the parent's symmetry. Defaults to None.
-            cutoff (float): Every bond within this distance (Angstrom) couples. A sublattice
-                pair without such a bond still couples through its shortest bonds, so the
-                default of 0 keeps only the shortest bonds of each pair.
+            cutoff (float): With cutoff (and shells) 0, every sublattice pair of the
+                parent, a sublattice with itself included, couples through its nearest bonds
+                only. Additionally, all other bonds between magnetic sites within this
+                radius (Angstrom) couple. Each symmetry orbit of bonds is one J, so a longer
+                cutoff adds J's, which need more orderings to fit. Defaults to 0.
+            shells (int): Sets the cutoff halfway between the shells-th and the next distinct
+                bond length between magnetic sites of the parent. Being relative, one value
+                suits any cell, as in high-throughput use. If both are given, the longer
+                cutoff wins and is stored as ``cutoff``. Defaults to 0.
             tol (float): Deprecated and ignored. Symmetry decides which bonds share a J, so
                 there are no shells of near-equal length any more.
             symprec (float): Symmetry tolerance (Angstrom) for finding the parent's
@@ -644,7 +692,6 @@ class HeisenbergMapper:
         self.energies_ = energies
         self.parent_ = parent
 
-        self.cutoff = cutoff
         self.symprec = symprec
         self.matcher = matcher
         self.default_magmoms = default_magmoms
@@ -659,7 +706,10 @@ class HeisenbergMapper:
         # The model: sublattices and interactions, defined on the parent cell.
         if parent is None:
             parent = self._inferred_parent(ordered_structures, energies, magnetic_species)
-        self.parent = ParentCell(parent, magnetic_species, cutoff=cutoff, symprec=symprec)
+        self.parent = ParentCell(parent, magnetic_species, cutoff=cutoff, shells=shells, symprec=symprec)
+        # The cutoff in Angstrom, also when it came from shells.
+        self.cutoff = self.parent.cutoff
+        self.shells = shells
 
         # The data: every ordering mapped onto the parent, deduplicated and sorted by energy per magnetic ion.
         orderings = [

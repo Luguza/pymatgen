@@ -380,6 +380,53 @@ class TestHeisenbergMapperKnownHamiltonian:
         # With a cutoff, every A-B bond within it couples, each orbit its own J.
         assert a_b_lengths(cutoff=1.1) == approx([0.96, 1.04], abs=1e-6)
 
+    def test_shells_set_the_cutoff_between_bond_lengths(self):
+        # Distinct magnetic bond lengths: A-B 1.0, chains 1.6, A-B diagonal 1.89, along x 2.0.
+        def cutoff(shells):
+            return ParentCell(self._structure([[1]], [[1]]), {self.A, self.B}, shells=shells).cutoff
+
+        diagonal = np.hypot(self.D_AB, self.D_AA)
+        assert cutoff(1) == approx((self.D_AB + self.D_AA) / 2, abs=1e-6)
+        assert cutoff(2) == approx((self.D_AA + diagonal) / 2, abs=1e-6)
+
+    def test_mapper_with_shells_matches_mapper_with_their_cutoff(self):
+        structures = [self._structure(*spins) for spins in self.ORDERINGS]
+        energies = [self._energy(*spins) for spins in self.ORDERINGS]
+        by_shells = HeisenbergMapper(structures, energies, shells=1)
+        by_cutoff = HeisenbergMapper(structures, energies, cutoff=by_shells.cutoff)
+
+        assert by_shells.cutoff == approx((self.D_AB + self.D_AA) / 2, abs=1e-6)
+        assert by_shells.dists == by_cutoff.dists
+
+    def test_one_shell_still_couples_every_sublattice_pair(self):
+        # One shell holds only the A-B bond (1.0); the A-A and B-B chains (1.6) lie beyond
+        # it and still couple through their nearest bonds.
+        structures = [self._structure(*spins) for spins in self.ORDERINGS]
+        energies = [self._energy(*spins) for spins in self.ORDERINGS]
+        hm = HeisenbergMapper(structures, energies, shells=1)
+
+        assert set(hm.interactions) == {(0, 0), (0, 1), (1, 1)}
+
+    def test_zero_shells_keep_only_the_nearest_bonds(self):
+        structures = [self._structure(*spins) for spins in self.ORDERINGS]
+        energies = [self._energy(*spins) for spins in self.ORDERINGS]
+        baseline = HeisenbergMapper(structures, energies)
+
+        assert HeisenbergMapper(structures, energies, shells=0).dists == baseline.dists
+        assert baseline.cutoff == 0
+
+    @pytest.mark.parametrize(("cutoff", "shells"), [(1.2, 2), (2.1, 1)])
+    def test_cutoff_and_shells_together_take_the_further_reach(self, cutoff, shells):
+        def reach(**kwargs):
+            return ParentCell(self._structure([[1]], [[1]]), {self.A, self.B}, **kwargs).cutoff
+
+        assert reach(cutoff=cutoff, shells=shells) == max(cutoff, reach(shells=shells))
+
+    @pytest.mark.parametrize("shells", [-1, 1000])
+    def test_shells_out_of_range_raise(self, shells):
+        with pytest.raises(ValueError, match="shells"):
+            ParentCell(self._structure([[1]], [[1]]), {self.A, self.B}, shells=shells)
+
     def test_tol_is_deprecated(self):
         structures = [self._structure(*spins) for spins in self.ORDERINGS]
         energies = [self._energy(*spins) for spins in self.ORDERINGS]
