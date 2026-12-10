@@ -9,11 +9,18 @@ import pytest
 from pytest import approx
 from scipy.constants import physical_constants
 
-from pymatgen.analysis.magnetism.heisenberg import Bond, HeisenbergMapper, HeisenbergModel, ParentCell
+from pymatgen.analysis.magnetism.heisenberg import (
+    Bond,
+    HeisenbergMapper,
+    HeisenbergModel,
+    ParentCell,
+    paramagnetic_parent,
+)
 from pymatgen.analysis.structure_matcher import StructureMatcher
 from pymatgen.core import Lattice, Species
 from pymatgen.core.structure import Structure
 from pymatgen.io.vampire import JOULE_PER_MEV, UNIT_CELL_FILE, VampireInput
+from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 # Taken from scipy rather than copied out of HeisenbergMapper.get_mft_temperature, so a
 # wrong constant in the implementation shows up here instead of cancelling out.
@@ -249,6 +256,68 @@ class TestHeisenbergMapperKnownHamiltonian:
         assert len(j_columns) == 2
         assert ab in j_columns  # the short A-B bond survives; one of the 1.6 A chains is cut
         assert len({aa, bb} & set(j_columns)) == 1
+        # The model reports the J it left out.
+        assert hm.get_heisenberg_model().dropped_exchange == list({aa, bb} - set(j_columns))
+
+    # Six orderings for four parameters, with non-Heisenberg energy on the FM cell, so the fit
+    # leaves residuals and no single ordering fixes a parameter.
+    NOISY_ORDERINGS = (
+        *ORDERINGS,
+        ([[1, 1], [1, 1]], [[1, 1], [1, -1]]),  # A FM/B stripe, 2x2
+        ([[1, 1], [1, -1]], [[-1, -1], [-1, -1]]),  # A stripe/B down, 2x2
+    )
+
+    def _noisy_model(self) -> HeisenbergModel:
+        structures = [self._structure(*spins) for spins in self.NOISY_ORDERINGS]
+        energies = [self._energy(*spins) for spins in self.NOISY_ORDERINGS]
+        energies[0] += 0.05  # eV, on the 2-ion FM cell
+        return HeisenbergMapper(structures, energies).get_heisenberg_model()
+
+    def test_exchange_standard_errors_follow_the_fit_covariance(self):
+        model = self._noisy_model()
+
+        # Covariance of the least-squares parameters: sigma^2 (X^T X)^-1, sigma in meV.
+        X = model.ex_mat.drop(columns="E").to_numpy(dtype=float)
+        covariance = model.residual_standard_error**2 * np.linalg.inv(X.T @ X)
+        j_columns = [col for col in model.ex_mat.columns if col not in ("E", "E0")]
+        expected = dict(zip(j_columns, np.sqrt(np.diag(covariance))[1:], strict=True))
+        assert model.exchange_standard_errors == approx(expected, rel=1e-9)
+
+    def test_cross_validated_r_squared_compares_leave_one_out_error_with_energy_spread(self):
+        model = self._noisy_model()
+
+        energy_spread = np.std(model.energies_per_magnetic_ion) * 1000  # meV
+        expected = 1 - (model.leave_one_out_error / energy_spread) ** 2
+        assert model.cross_validated_r_squared == approx(expected, rel=1e-12)
+
+    def test_predicted_energies_reproduce_exact_energies(self):
+        # Moments are +-1 here, so predicting with unit moments reproduces the fitted energies.
+        hm = self._mapper()
+        hm.get_exchange()
+
+        predicted = hm.predicted_energies_per_magnetic_ion(hm.structures, moment=1.0)
+        assert predicted == approx(hm.energies_per_magnetic_ion, abs=1e-9)
+
+    def test_design_matrix_holds_e0_and_the_spin_signs(self):
+        hm = self._mapper()
+
+        # Moments are +-1 here, so the signs equal the spin products of the exchange matrix.
+        rows = hm.parent.design_matrix(hm.structures)
+        expected = hm.ex_mat[["E0", *(label for label in hm.dists)]].to_numpy(dtype=float)
+        assert rows == approx(expected)
+
+    def test_max_moment_ratio_leaves_out_orderings_whose_moments_drifted(self):
+        # The A up / B down ordering converged with its B moment halved.
+        structures = [self._structure(*spins) for spins in self.NOISY_ORDERINGS]
+        energies = [self._energy(*spins) for spins in self.NOISY_ORDERINGS]
+        drifted = self._structure([[1]], [[-0.5]])
+        structures.append(drifted)
+        energies.append(self._energy([[1]], [[-0.5]]))
+
+        assert len(HeisenbergMapper(structures, energies).orderings) == len(structures)
+        stable = HeisenbergMapper(structures, energies, max_moment_ratio=1.15).orderings
+        assert len(stable) == len(structures) - 1
+        assert all(ordering.structure != drifted for ordering in stable)
 
     def test_degenerate_orderings_are_dropped(self):
         # The same state in a 1x1 and in a 2x2 cell has the same energy per magnetic ion,
@@ -988,3 +1057,15 @@ class TestHeisenbergModelToVampire:
         for line in interaction_lines:
             _, site_i, site_j = (int(value) for value in line.split()[:3])
             assert material_of_site[site_i] != material_of_site[site_j]
+
+
+def test_paramagnetic_parent_removes_moments_and_distortion():
+    cubic = Structure(Lattice.cubic(4.0), ["Mn", "O"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+    distorted = cubic.copy()
+    distorted.translate_sites([0], [0.01, 0, 0])
+    distorted.add_site_property("magmom", [3.0, 0.0])
+
+    parent = paramagnetic_parent(distorted)
+
+    assert "magmom" not in parent.site_properties
+    assert SpacegroupAnalyzer(parent).get_space_group_number() == 221  # Pm-3m

@@ -119,6 +119,10 @@ DIST_EPSILON = 1e-6
 # Symmetry tolerance (Angstrom) for finding the parent's sublattices, as in SpacegroupAnalyzer.
 DEFAULT_SYMPREC = 0.01
 
+# Symmetry tolerance (Angstrom) of paramagnetic_parent: loose enough to undo the small
+# distortion an ordered phase leaves in the geometry.
+PARAMAGNETIC_PARENT_SYMPREC = 0.1
+
 # 'sublattice_id' of nonmagnetic parent sites. Not None, which Structure.from_sites warns about.
 _NONMAGNETIC_SUBLATTICE_ID = -1
 
@@ -159,6 +163,24 @@ def _analyzer(structure: Structure, **kwargs) -> CollinearMagneticStructureAnaly
         structure.remove_oxidation_states(),
         **{"make_primitive": False, "threshold": 0.0, "threshold_nonmag": 100.0, **kwargs},
     )
+
+
+def paramagnetic_parent(structure: Structure, symprec: float = PARAMAGNETIC_PARENT_SYMPREC) -> Structure:
+    """Return `structure` without moments, symmetrized to its primitive paramagnetic cell.
+
+    Experimental and relaxed geometries often keep a small distortion of the ordered phase,
+    which would split the magnetic sublattices and change the interactions of the parent.
+
+    Args:
+        structure (Structure): Any cell of the material, with or without moments.
+        symprec (float): Symmetry tolerance (Angstrom) of the symmetrization.
+    """
+    structure = structure.copy()
+    # Moments, as site property or species spin, would lower the symmetry.
+    if "magmom" in structure.site_properties:
+        structure.remove_site_property("magmom")
+    structure.remove_spin()
+    return SpacegroupAnalyzer(structure, symprec=symprec).get_primitive_standard_structure()
 
 
 def _default_matcher() -> StructureMatcher:
@@ -318,6 +340,23 @@ class ParentCell:
     def sublattice_ids(self) -> list[int]:
         """Sublattice id of each site of magnetic_structure."""
         return self.magnetic_structure.site_properties["sublattice_id"]
+
+    def design_matrix(self, structures: list[Structure], default_magmoms: dict | None = None) -> np.ndarray:
+        """One row per ordering: 1 for E0, then its spin-sign products per interaction.
+
+        Every interaction gets a column, in the order of interactions. Signs, not moments, so
+        it serves orderings before their moments are computed, e.g. to choose which to compute.
+
+        Args:
+            structures (list[Structure]): Orderings with moments, in supercells of the parent.
+            default_magmoms (dict): Elements that can carry a moment, as in ComputedOrdering.
+        """
+        rows = []
+        for structure in structures:
+            # The energy is unused: only the spin products are read.
+            ordering = ComputedOrdering(structure, 0.0, self, default_magmoms=default_magmoms)
+            rows.append([1.0, *ordering.spin_products(signs_only=True).values()])
+        return np.array(rows).reshape(len(structures), 1 + len(self.interactions))
 
     def coupled_bonds(self, structure: Structure):
         """Yield (i, j, image, interaction) for every coupled bond between sites of structure,
@@ -632,6 +671,7 @@ class HeisenbergMapper:
         symprec: float = DEFAULT_SYMPREC,
         matcher: StructureMatcher | None = None,
         default_magmoms: dict[str, float] | None = None,
+        max_moment_ratio: float | None = None,
     ) -> None:
         """Map collinear orderings, possibly in different supercells of a common parent
         cell, onto a classical Heisenberg model.
@@ -670,6 +710,10 @@ class HeisenbergMapper:
                 structure that carries no moments at all. It replaces default_magmoms.yaml
                 rather than extending it, so list every magnetic element. Defaults to None,
                 which uses default_magmoms.yaml.
+            max_moment_ratio (float): Leaves out each ordering with a moment outside
+                [1 / max_moment_ratio, max_moment_ratio] times the mean moment of its sublattice
+                in the lowest ordering: its calculation converged to another magnetic state,
+                which corrupts the fit. Defaults to None, which keeps every ordering.
         """
         if parent is not None and not isinstance(parent, Structure):
             raise TypeError(
@@ -716,7 +760,7 @@ class HeisenbergMapper:
             ComputedOrdering(struct, energy, self.parent, matcher, default_magmoms=default_magmoms)
             for struct, energy in zip(ordered_structures, energies, strict=True)
         ]
-        self.orderings = HeisenbergScreener(orderings, screen=False).screened_orderings
+        self.orderings = HeisenbergScreener(orderings, max_moment_ratio=max_moment_ratio).screened_orderings
         if len(self.orderings) < 2:
             raise ValueError("HeisenbergMapper needs at least 2 unique orderings.")
 
@@ -779,6 +823,21 @@ class HeisenbergMapper:
     def dists(self) -> dict[str, float]:
         """Bond length (Angstrom) of each J label."""
         return {interaction.label: interaction.length for interaction in self.parent.interactions}
+
+    def predicted_energies_per_magnetic_ion(self, structures: list[Structure], moment: float) -> list[float]:
+        """Energy per magnetic ion (eV) the fitted model predicts for each ordering.
+
+        Every moment counts as its sign times `moment`, so orderings compare alike whether
+        their moments were computed or only guessed. A J left out of the fit counts as 0.
+
+        Args:
+            structures (list[Structure]): Orderings with moments, in supercells of the parent.
+            moment (float): Moment (muB) of every magnetic site.
+        """
+        ex_params = self.ex_params if self.ex_params is not None else self.get_exchange()[0]
+        exchange = [ex_params.get(label, 0.0) * moment**2 / _MEV_PER_EV for label in self.dists]
+        rows = self.parent.design_matrix(structures, self.default_magmoms)
+        return (rows @ np.array([ex_params["E0"], *exchange])).tolist()
 
     @staticmethod
     def _magnetic_species(ordered_structures: list[Structure], default_magmoms: dict[str, float] | None) -> set[str]:
@@ -1186,7 +1245,7 @@ class HeisenbergMapper:
 class HeisenbergScreener:
     """Clean and screen magnetic orderings."""
 
-    def __init__(self, orderings: list[ComputedOrdering], screen=False):
+    def __init__(self, orderings: list[ComputedOrdering], screen=False, max_moment_ratio: float | None = None):
         """Pre-processes magnetic orderings for HeisenbergMapper.
         It prioritizes low-energy orderings with large and localized magnetic moments.
 
@@ -1194,12 +1253,17 @@ class HeisenbergScreener:
             orderings (list[ComputedOrdering]): The orderings to screen. Each one already
                 owns its magnetic-only substructure and its per-magnetic-ion energy.
             screen (bool): Try to screen out high energy and low-spin configurations.
+            max_moment_ratio (float): Drop each ordering with a moment outside
+                [1 / max_moment_ratio, max_moment_ratio] times the mean moment of its
+                sublattice in the lowest ordering. None keeps every ordering.
 
         Attributes:
             screened_orderings (list[ComputedOrdering]): Deduplicated orderings, sorted by
                 energy per magnetic ion.
         """
         orderings = self._do_cleanup(orderings)
+        if max_moment_ratio is not None:
+            orderings = self._drop_unstable(orderings, max_moment_ratio)
 
         # If there are more than 2 orderings, we want to perform a
         # screening to prioritize well-behaved ones
@@ -1228,6 +1292,29 @@ class HeisenbergScreener:
             energy = round(ordering.energy_per_magnetic_ion, _DUPLICATE_DECIMALS)
             unique.setdefault((energy, *spin_products), ordering)
         return sorted(unique.values(), key=lambda ordering: ordering.energy_per_magnetic_ion)
+
+    @staticmethod
+    def _drop_unstable(orderings: list[ComputedOrdering], max_moment_ratio: float) -> list[ComputedOrdering]:
+        """Keep the orderings whose every moment is within max_moment_ratio of its
+        sublattice's mean moment in the lowest ordering, orderings[0].
+        """
+
+        def moments(ordering: ComputedOrdering) -> list[tuple[int, float]]:
+            magmoms = np.abs(ordering.ideal_magnetic_structure.site_properties["magmom"])
+            return list(zip(ordering.sublattice_ids, magmoms, strict=True))
+
+        lowest_moments = defaultdict(list)
+        for sublattice, moment in moments(orderings[0]):
+            lowest_moments[sublattice].append(moment)
+        reference = {sublattice: np.mean(values) for sublattice, values in lowest_moments.items()}
+        return [
+            ordering
+            for ordering in orderings
+            if all(
+                1 / max_moment_ratio <= moment / reference[sublattice] <= max_moment_ratio
+                for sublattice, moment in moments(ordering)
+            )
+        ]
 
     @staticmethod
     def _do_screen(orderings: list[ComputedOrdering]):
@@ -1335,6 +1422,34 @@ class HeisenbergModel(MSONable):
         self.residual_standard_error = residual_standard_error
         self.leave_one_out_error = leave_one_out_error
         self.igraph = igraph
+
+    @property
+    def dropped_exchange(self) -> list[str]:
+        """The J's the model targets but the orderings could not separate, so left out of the fit."""
+        return [label for label in self.dists if label not in self.ex_params]
+
+    @property
+    def exchange_standard_errors(self) -> dict[str, float]:
+        """Standard error (meV/muB^2) of each fitted J: the square root of the diagonal of
+        the fit's covariance sigma^2 (X^T X)^-1, with sigma the residual standard error.
+        Infinity for n = p.
+        """
+        columns = [column for column in self.ex_mat.columns if column not in ("E", "E0")]
+        design_matrix = self.ex_mat[["E0", *columns]].to_numpy(dtype=float)
+        variances = np.diag(np.linalg.pinv(design_matrix.T @ design_matrix))[1:]
+        # The residual standard error is in meV, so the errors are in meV/muB^2.
+        return {
+            column: float(self.residual_standard_error * np.sqrt(variance))
+            for column, variance in zip(columns, variances, strict=True)
+        }
+
+    @property
+    def cross_validated_r_squared(self) -> float:
+        """Share of the energy variance the fit predicts for orderings it leaves out:
+        1 - (leave-one-out error / standard deviation of the energies)^2.
+        """
+        energy_spread = _MEV_PER_EV * float(np.std(self.energies_per_magnetic_ion))
+        return 1 - (self.leave_one_out_error / energy_spread) ** 2
 
     def as_dict(self):
         """Because some dicts have int keys, some sanitization is required for JSON compatibility."""
