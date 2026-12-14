@@ -5,9 +5,9 @@ collinear magnetic orderings.
 The model lives on a paramagnetic *parent cell* (:class:`ParentCell`): its
 symmetry orbits of sites are the magnetic sublattices, and its symmetry orbits
 of bonds are the :class:`Interaction` s, one exchange constant J each. Every
-ordering (:class:`ComputedOrdering`) is mapped onto the parent and contributes
-one row of spin products per interaction; :class:`HeisenbergMapper` fits the
-J's to all rows by least squares.
+ordering (:class:`MagneticOrdering`, with its energy :class:`ComputedOrdering`) is
+mapped onto the parent and contributes one row of spin products per interaction;
+:class:`HeisenbergMapper` fits the J's to all rows by least squares.
 
 Migrating from HeisenbergMapper 0.1
 -----------------------------------
@@ -99,6 +99,7 @@ from pymatgen.core.structure import Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Self
 
 __author__ = "Luguza, ncfrey"
@@ -341,22 +342,32 @@ class ParentCell:
         """Sublattice id of each site of magnetic_structure."""
         return self.magnetic_structure.site_properties["sublattice_id"]
 
-    def design_matrix(self, structures: list[Structure], default_magmoms: dict | None = None) -> np.ndarray:
-        """One row per ordering: 1 for E0, then its spin-sign products per interaction.
-
-        Every interaction gets a column, in the order of interactions. Signs, not moments, so
-        it serves orderings before their moments are computed, e.g. to choose which to compute.
+    def design_matrix(self, orderings: Sequence[MagneticOrdering], signs_only: bool = False) -> np.ndarray:
+        """One row per ordering: 1 for E0, then its spin products in the order of interactions.
 
         Args:
-            structures (list[Structure]): Orderings with moments, in supercells of the parent.
-            default_magmoms (dict): Elements that can carry a moment, as in ComputedOrdering.
+            orderings (Sequence[MagneticOrdering]): Orderings mapped onto this cell's structure.
+            signs_only (bool): Use the sign of each moment instead of its value.
         """
-        rows = []
-        for structure in structures:
-            # The energy is unused: only the spin products are read.
-            ordering = ComputedOrdering(structure, 0.0, self, default_magmoms=default_magmoms)
-            rows.append([1.0, *ordering.spin_products(signs_only=True).values()])
-        return np.array(rows).reshape(len(structures), 1 + len(self.interactions))
+        rows = [[1.0, *self.spin_products(ordering, signs_only).values()] for ordering in orderings]
+        return np.array(rows)
+
+    def spin_products(self, ordering: MagneticOrdering, signs_only: bool = False) -> dict[str, float]:
+        """-sum m_i m_j over the bonds of each interaction, per magnetic ion, keyed by label.
+
+        Args:
+            ordering (MagneticOrdering): An ordering mapped onto this cell's structure.
+            signs_only (bool): Use the sign of each moment instead of its value.
+        """
+        ideal = ordering.ideal_magnetic_structure
+        moments = np.array(ideal.site_properties["magmom"])
+        if signs_only:
+            moments = np.sign(moments)
+        products = dict.fromkeys((interaction.label for interaction in self.interactions), 0.0)
+        for i, j, _image, interaction in self.coupled_bonds(ideal):
+            products[interaction.label] -= moments[i] * moments[j]
+        # Halved, as coupled_bonds yields each bond from both ends, and divided by the number of magnetic ions.
+        return {label: total / (2 * len(moments)) for label, total in products.items()}
 
     def coupled_bonds(self, structure: Structure):
         """Yield (i, j, image, interaction) for every coupled bond between sites of structure,
@@ -518,13 +529,12 @@ class ParentCell:
         )
 
 
-class ComputedOrdering:
-    """One collinear magnetic ordering with its computed energy, mapped onto the parent cell."""
+class MagneticOrdering:
+    """One collinear magnetic ordering, mapped onto the parent cell."""
 
     def __init__(
         self,
         structure: Structure,
-        energy: float,
         parent: ParentCell,
         matcher: StructureMatcher | None = None,
         default_magmoms: dict | None = None,
@@ -532,7 +542,6 @@ class ComputedOrdering:
         """
         Args:
             structure (Structure): The ordering, with moments, in any supercell of the parent.
-            energy (float): Its total energy (eV).
             parent (ParentCell): The parent cell it is mapped onto.
             matcher (StructureMatcher): Maps the parent onto the ordering. It must have
                 primitive_cell=False and attempt_supercell=True. Defaults to None, which uses
@@ -556,7 +565,6 @@ class ComputedOrdering:
         # moments as site properties or as species spins, and induced moments on nonmagnetic
         # ions are zeroed out.
         self.structure = _analyzer(structure, default_magmoms=default_magmoms).structure
-        self.energy = energy
         self.parent = parent
         self.ideal_magnetic_structure = self._magnetic_sites_on_parent(matcher)
 
@@ -564,11 +572,6 @@ class ComputedOrdering:
     def magnetic_structure(self) -> Structure:
         """Sites of the magnetic species, including any whose moment relaxed to zero."""
         return Structure.from_sites(_magnetic_sites(self.structure, self.parent.magnetic_species))
-
-    @property
-    def energy_per_magnetic_ion(self) -> float:
-        """Total energy divided by the number of magnetic ions (eV)."""
-        return self.energy / len(self.magnetic_structure)
 
     @property
     def sublattice_ids(self) -> list[int]:
@@ -587,14 +590,7 @@ class ComputedOrdering:
         Args:
             signs_only (bool): Use the sign of each moment instead of its value.
         """
-        moments = np.array(self.ideal_magnetic_structure.site_properties["magmom"])
-        if signs_only:
-            moments = np.sign(moments)
-        products = dict.fromkeys((interaction.label for interaction in self.parent.interactions), 0.0)
-        for i, j, _image, interaction in self.coupled_bonds():
-            products[interaction.label] -= moments[i] * moments[j]
-        # Each bond is met once from each end.
-        return {label: total / (2 * len(moments)) for label, total in products.items()}
+        return self.parent.spin_products(self, signs_only)
 
     @cached_property
     def coupling_graph(self) -> StructureGraph:
@@ -635,6 +631,34 @@ class ComputedOrdering:
         ideal = Structure.from_sites(_magnetic_sites(matched_parent, self.parent.magnetic_species))
         ideal.add_site_property("magmom", self.magnetic_structure.site_properties["magmom"])
         return ideal
+
+
+class ComputedOrdering(MagneticOrdering):
+    """One collinear magnetic ordering with its computed energy, mapped onto the parent cell."""
+
+    def __init__(
+        self,
+        structure: Structure,
+        energy: float,
+        parent: ParentCell,
+        matcher: StructureMatcher | None = None,
+        default_magmoms: dict | None = None,
+    ):
+        """
+        Args:
+            structure (Structure): The ordering, with moments, in any supercell of the parent.
+            energy (float): Its total energy (eV).
+            parent (ParentCell): The parent cell it is mapped onto.
+            matcher (StructureMatcher): As in MagneticOrdering.
+            default_magmoms (dict): As in MagneticOrdering.
+        """
+        super().__init__(structure, parent, matcher, default_magmoms)
+        self.energy = energy
+
+    @property
+    def energy_per_magnetic_ion(self) -> float:
+        """Total energy divided by the number of magnetic ions (eV)."""
+        return self.energy / len(self.magnetic_structure)
 
 
 class HeisenbergMapper:
@@ -824,19 +848,19 @@ class HeisenbergMapper:
         """Bond length (Angstrom) of each J label."""
         return {interaction.label: interaction.length for interaction in self.parent.interactions}
 
-    def predicted_energies_per_magnetic_ion(self, structures: list[Structure], moment: float) -> list[float]:
+    def predicted_energies_per_magnetic_ion(self, orderings: Sequence[MagneticOrdering], moment: float) -> list[float]:
         """Energy per magnetic ion (eV) the fitted model predicts for each ordering.
 
         Every moment counts as its sign times `moment`, so orderings compare alike whether
         their moments were computed or only guessed. A J left out of the fit counts as 0.
 
         Args:
-            structures (list[Structure]): Orderings with moments, in supercells of the parent.
+            orderings (Sequence[MagneticOrdering]): Orderings mapped onto the parent's structure.
             moment (float): Moment (muB) of every magnetic site.
         """
         ex_params = self.ex_params if self.ex_params is not None else self.get_exchange()[0]
         exchange = [ex_params.get(label, 0.0) * moment**2 / _MEV_PER_EV for label in self.dists]
-        rows = self.parent.design_matrix(structures, self.default_magmoms)
+        rows = self.parent.design_matrix(orderings, signs_only=True)
         return (rows @ np.array([ex_params["E0"], *exchange])).tolist()
 
     @staticmethod
@@ -903,15 +927,13 @@ class HeisenbergMapper:
         Drops each J whose column depends linearly on E0 and the shorter J's, with a UserWarning.
         """
         # Rows: per ordering, the energy to fit and the spin products each J multiplies.
-        rows = [
-            {"E": ordering.energy_per_magnetic_ion, "E0": 1.0, **ordering.spin_products()}
-            for ordering in self.orderings
-        ]
-        ex_mat = pd.DataFrame(rows)
+        columns = ["E0", *self.dists]
+        ex_mat = pd.DataFrame(self.parent.design_matrix(self.orderings), columns=columns)
+        ex_mat.insert(0, "E", self.energies_per_magnetic_ion)
 
         # Columns: shortest first, each J the orderings can separate from E0 and the shorter J's.
         # Signs, not moments: small moment differences between orderings would hide a dependence.
-        sign_mat = pd.DataFrame([{"E0": 1.0, **ordering.spin_products(signs_only=True)} for ordering in self.orderings])
+        sign_mat = pd.DataFrame(self.parent.design_matrix(self.orderings, signs_only=True), columns=columns)
         kept = ["E0"]
         dropped: list[str] = []
         dists = self.dists

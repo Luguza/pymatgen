@@ -13,6 +13,7 @@ from pymatgen.analysis.magnetism.heisenberg import (
     Bond,
     HeisenbergMapper,
     HeisenbergModel,
+    MagneticOrdering,
     ParentCell,
     paramagnetic_parent,
 )
@@ -295,15 +296,26 @@ class TestHeisenbergMapperKnownHamiltonian:
         hm = self._mapper()
         hm.get_exchange()
 
-        predicted = hm.predicted_energies_per_magnetic_ion(hm.structures, moment=1.0)
+        predicted = hm.predicted_energies_per_magnetic_ion(hm.orderings, moment=1.0)
         assert predicted == approx(hm.energies_per_magnetic_ion, abs=1e-9)
 
     def test_design_matrix_holds_e0_and_the_spin_signs(self):
         hm = self._mapper()
 
         # Moments are +-1 here, so the signs equal the spin products of the exchange matrix.
-        rows = hm.parent.design_matrix(hm.structures)
+        rows = hm.parent.design_matrix(hm.orderings, signs_only=True)
         expected = hm.ex_mat[["E0", *(label for label in hm.dists)]].to_numpy(dtype=float)
+        assert rows == approx(expected)
+
+    @pytest.mark.parametrize("shells", [1, 2])
+    def test_orderings_mapped_onto_one_cell_serve_another_of_the_same_parent(self, shells):
+        parent = self._structure([[1]], [[1]])
+        structures = [self._structure(*spins) for spins in self.ORDERINGS]
+        cell = ParentCell(parent, {self.A, self.B})
+        other = ParentCell(parent, {self.A, self.B}, shells=shells)
+
+        rows = other.design_matrix([MagneticOrdering(s, cell) for s in structures])
+        expected = other.design_matrix([MagneticOrdering(s, other) for s in structures])
         assert rows == approx(expected)
 
     def test_max_moment_ratio_leaves_out_orderings_whose_moments_drifted(self):
