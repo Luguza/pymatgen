@@ -47,10 +47,8 @@ different supercells can be fitted together. This changed the public surface:
   leave_one_out_error)`` rather than ``ex_params`` alone. It is a least-squares fit
   over all orderings instead of an exactly-determined solve. The ``{"<J>": ...}``
   fallback for a single interaction is gone: that J is now fitted together with E0.
-  ``residual_standard_error`` estimates the size of the fit error, DFT noise plus
-  exchange beyond the cutoff, in meV per magnetic ion; ``leave_one_out_error`` is the
-  RMS error of predicting each ordering from a fit to all the others. Both are also
-  stored on the mapper and on :class:`HeisenbergModel`; see ``get_exchange``.
+  Both errors are also stored on the mapper and on :class:`HeisenbergModel`; see
+  ``get_exchange``.
   ``get_exchange`` reports an ill-conditioned fit with a ``UserWarning``
   instead of the module logger.
 * Interactions are no longer cut to n - 1 for n orderings, longest first.
@@ -209,11 +207,7 @@ def _as_image(cells) -> tuple[int, int, int]:
 
 def _residual_standard_error(design_matrix: np.ndarray, energies: np.ndarray, params: np.ndarray) -> float:
     """Residual standard error sqrt(RSS / (n - p)) of the least-squares fit params, with RSS
-    the sum of squared fit errors, n the rows and p the parameters.
-
-    Each fitted parameter removes one dimension of the noise from the fit errors, so
-    RSS / n would underestimate it. Infinity for n = p: the fit is then exact and leaves
-    no estimate.
+    the sum of squared fit errors, n the rows and p the parameters. Infinity for n = p.
     """
     n_rows, n_params = design_matrix.shape
     degrees_of_freedom = n_rows - n_params
@@ -285,9 +279,8 @@ class ParentCell:
                 radius (Angstrom) couple. Each symmetry orbit of bonds is one J, so a longer
                 cutoff adds J's, which need more orderings to fit. Defaults to 0.
             shells (int): Sets the cutoff halfway between the shells-th and the next distinct
-                bond length between magnetic sites; lengths within symprec count as one. Being
-                relative, one value suits any cell, as in high-throughput use. If both are
-                given, the longer cutoff wins. Defaults to 0.
+                bond length between magnetic sites; lengths within symprec count as one. If
+                both are given, the longer cutoff wins. Defaults to 0.
             symprec (float): Symmetry tolerance (Angstrom) for the sublattices and interactions.
                 Defaults to 0.01.
 
@@ -298,7 +291,6 @@ class ParentCell:
         self.structure = _nonmagnetic(structure).get_primitive_structure()
         self.magnetic_species = magnetic_species
         self.symprec = symprec
-        self.shells = shells
         # The longest coupled bond beyond the nearest ones, in Angstrom.
         self.cutoff = max(cutoff, self._cutoff_of_shells(shells))
 
@@ -713,9 +705,8 @@ class HeisenbergMapper:
                 radius (Angstrom) couple. Each symmetry orbit of bonds is one J, so a longer
                 cutoff adds J's, which need more orderings to fit. Defaults to 0.
             shells (int): Sets the cutoff halfway between the shells-th and the next distinct
-                bond length between magnetic sites of the parent. Being relative, one value
-                suits any cell, as in high-throughput use. If both are given, the longer
-                cutoff wins and is stored as ``cutoff``. Defaults to 0.
+                bond length between magnetic sites of the parent. If both are given, the
+                longer cutoff wins and is stored as ``cutoff``. Defaults to 0.
             tol (float): Deprecated and ignored. Symmetry decides which bonds share a J, so
                 there are no shells of near-equal length any more.
             symprec (float): Symmetry tolerance (Angstrom) for finding the parent's
@@ -777,7 +768,6 @@ class HeisenbergMapper:
         self.parent = ParentCell(parent, magnetic_species, cutoff=cutoff, shells=shells, symprec=symprec)
         # The cutoff in Angstrom, also when it came from shells.
         self.cutoff = self.parent.cutoff
-        self.shells = shells
 
         # The data: every ordering mapped onto the parent, deduplicated and sorted by energy per magnetic ion.
         orderings = [
@@ -963,22 +953,15 @@ class HeisenbergMapper:
         J_ij * m_i * m_j); this keeps moment magnitudes that differ between orderings out
         of the fitted J_ij.
 
-        The fit models the energies per magnetic ion as E = X beta + epsilon, with X the
-        exchange matrix ex_mat without its 'E' column and beta the parameters E0 and J_ij.
-        The error epsilon holds both the DFT noise and the exchange beyond the cutoff that
-        the model leaves out. The residual standard error estimates the size of epsilon, so
-        it cannot tell the two apart: if it drops when the fit is rerun with a larger
-        cutoff, the missing exchange dominated. Like the energies it fits, it is per
-        magnetic ion; to compare it with a DFT error per atom, multiply it by the magnetic
-        ions per atom.
+        The fit error holds both the DFT noise and the exchange beyond the cutoff.
 
         All three return values are also stored on the mapper.
 
         Returns:
             ex_params (dict[str, float]): J_ij in meV/muB^2 and 'E0' in eV per magnetic ion.
-            residual_standard_error (float): Size of epsilon in meV per magnetic ion,
-                sqrt(RSS / (n - p)) with RSS the sum of squared fit errors, n the orderings
-                and p the fitted parameters, E0 included. Infinity for n = p, where the fit is exact.
+            residual_standard_error (float): Size of the fit error in meV per magnetic ion,
+                sqrt(RSS / (n - p)) over the n orderings and p fitted parameters, E0
+                included. Infinity for n = p, where the fit is exact.
             leave_one_out_error (float): RMS error of predicting each ordering's energy from a
                 fit to all the others, in meV per magnetic ion; infinity if some ordering
                 alone fixes a parameter.
@@ -1418,10 +1401,7 @@ class HeisenbergModel(MSONable):
                 (they multiply the raw moments, see HeisenbergMapper.get_exchange); the
                 included 'E0' offset is in eV per magnetic ion.
             residual_standard_error (float): Size of the error of the fit that produced
-                ex_params, DFT noise plus exchange beyond the cutoff, in meV per magnetic ion
-                (see HeisenbergMapper.get_exchange): sqrt(RSS / (n - p)) with RSS the sum of
-                squared fit errors, n the orderings and p the fitted parameters, E0
-                included. Infinity for n = p.
+                ex_params, in meV per magnetic ion (see HeisenbergMapper.get_exchange).
             leave_one_out_error (float): RMS error of predicting each ordering's energy from a
                 fit to all the others, in meV per magnetic ion.
             igraph (StructureGraph): Exchange interaction graph, edge weights in meV.
