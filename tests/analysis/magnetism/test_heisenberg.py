@@ -763,6 +763,14 @@ class TestHeisenbergMeanFieldTemperature:
         assert bool(j_avg > 0) == fm_ground_state
         assert j_avg == approx(self.Z * j_nn * 1000, abs=1e-6)
 
+    @pytest.mark.parametrize("j_nn", [0.010, -0.010])
+    def test_model_mean_field_critical_temperature_is_z_j_over_3_kb(self, j_nn):
+        # The square lattice is bipartite, so ferro- and antiferromagnet share Tc = z |J| / (3 k_B).
+        model = self._mapper(j_nn).get_heisenberg_model()
+
+        tc_expected = self.Z * abs(j_nn) * 1000 / (3 * K_BOLTZMANN)
+        assert model.mean_field_critical_temperature == approx(tc_expected, rel=1e-6)  # ~154.7 K
+
 
 class TestHeisenbergMapperFullCellSymmetry:
     """Site equivalence must be read from the full structure. Removing the

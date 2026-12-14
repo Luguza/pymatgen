@@ -135,6 +135,9 @@ _MAX_CONDITION_NUMBER = 1e5
 # Converts the fitted energies from eV to meV.
 _MEV_PER_EV = 1000
 
+# Boltzmann constant in meV/K, for the mean-field critical temperature.
+_BOLTZMANN_MEV_PER_K = 0.08617333262
+
 # Decimals to which two orderings' energies and spin products must agree to count as duplicates.
 _DUPLICATE_DECIMALS = 6
 
@@ -1452,6 +1455,24 @@ class HeisenbergModel(MSONable):
         """
         energy_spread = _MEV_PER_EV * float(np.std(self.energies_per_magnetic_ion))
         return 1 - (self.leave_one_out_error / energy_spread) ** 2
+
+    @property
+    def mean_field_critical_temperature(self) -> float:
+        """Mean-field critical temperature (K) of classical unit spins on igraph's cell.
+
+        In mean field, a classical unit spin aligns with its neighbors' field h to
+        h / (3 k_B T), so order sets in when 3 k_B T reaches the largest eigenvalue of
+        the cell's exchange matrix. Its eigenvector is the spin pattern that orders.
+        """
+        num_sites = len(self.igraph.structure)
+        # Entry (i, j) sums the bonds from site i to site j and to j's periodic images (meV).
+        exchange_matrix = np.zeros((num_sites, num_sites))
+        for site in range(num_sites):
+            for neighbor in self.igraph.get_connected_sites(site):
+                exchange_matrix[site, neighbor.index] += neighbor.weight
+        eigenvalues = np.linalg.eigvalsh(exchange_matrix)
+        strongest_ordering_energy = float(eigenvalues.max())  # meV
+        return strongest_ordering_energy / (3 * _BOLTZMANN_MEV_PER_K)
 
     def as_dict(self):
         """Because some dicts have int keys, some sanitization is required for JSON compatibility."""
